@@ -57,13 +57,17 @@ const state = {
   hintT: 0,                // controls hint fade
   winner: null,
   players: [],
-  ball: { x: 0, y: 0, vx: 0, vy: 0, owner: null, lastTouch: null },
+  ball: { x: 0, y: 0, vx: 0, vy: 0, owner: null, lastTouch: null, freeT: 0 },
   confetti: [],
   crowd: [],
   keys: {},
   mouse: { x: 0, y: 0, clicked: false },
   active: null,            // controlled azure player
   message: "",
+  muted: false,            // sound toggle (speaker icon, top right)
+  stuckT: 0,               // seconds the ball has barely moved near an edge
+  stuckX: 0, stuckY: 0,    // ball position at the last stuck sample
+  stuckSampleT: 0,         // time since the last stuck sample
 };
 
 // Formations: [gk, df, df, fw, fw] as fractions of the pitch (x from own goal).
@@ -132,7 +136,10 @@ function startMatch() {
   state.phase = "play"; state.phaseT = 0;
   state.crowdBoost = 0; state.hintT = 9; state.winner = null;
   state.confetti = [];
+  state.stuckT = 0; state.stuckSampleT = 0;
   resetKickoff("azure");
+  soundClick();
+  soundWhistleShort();
 }
 
 function nearestToBall(team) {
@@ -146,27 +153,88 @@ function nearestToBall(team) {
 }
 
 // ---------- audio (tiny synth, starts on first gesture) ----------
+// Everything is synthesized with the Web Audio API: oscillators and one
+// shared white-noise buffer. No audio files, the game stays fully offline.
 let audioCtx = null;
-function beep(freq, dur, type, vol, when) {
-  if (!audioCtx) return;
-  const o = audioCtx.createOscillator(), g = audioCtx.createGain();
-  o.type = type || "sine"; o.frequency.value = freq;
-  g.gain.setValueAtTime(vol || 0.05, audioCtx.currentTime + (when || 0));
-  g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + (when || 0) + dur);
-  o.connect(g); g.connect(audioCtx.destination);
-  o.start(audioCtx.currentTime + (when || 0)); o.stop(audioCtx.currentTime + (when || 0) + dur + 0.02);
+let noiseBuf = null;
+function ensureAudio() {
+  if (!audioCtx) {
+    try {
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      const len = audioCtx.sampleRate;
+      noiseBuf = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
+      const data = noiseBuf.getChannelData(0);
+      for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+    } catch (e) { audioCtx = null; }
+  }
+  if (audioCtx && audioCtx.state === "suspended") audioCtx.resume();
 }
-function soundGoal() { beep(523, 0.16, "triangle", 0.06, 0); beep(659, 0.16, "triangle", 0.06, 0.12); beep(784, 0.3, "triangle", 0.07, 0.24); }
+function beep(freq, dur, type, vol, when, slideTo) {
+  if (!audioCtx || state.muted) return;
+  const t0 = audioCtx.currentTime + (when || 0);
+  const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+  o.type = type || "sine";
+  o.frequency.setValueAtTime(freq, t0);
+  if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t0 + dur);
+  g.gain.setValueAtTime(vol || 0.05, t0);
+  g.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
+  o.connect(g); g.connect(audioCtx.destination);
+  o.start(t0); o.stop(t0 + dur + 0.02);
+}
+function noiseHit(dur, vol, filterFreq, type, when) {
+  if (!audioCtx || state.muted || !noiseBuf) return;
+  const t0 = audioCtx.currentTime + (when || 0);
+  const src = audioCtx.createBufferSource();
+  src.buffer = noiseBuf; src.loop = true;
+  const f = audioCtx.createBiquadFilter();
+  f.type = type || "lowpass"; f.frequency.value = filterFreq || 800;
+  const g = audioCtx.createGain();
+  g.gain.setValueAtTime(vol || 0.05, t0);
+  g.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
+  src.connect(f); f.connect(g); g.connect(audioCtx.destination);
+  src.start(t0); src.stop(t0 + dur + 0.02);
+}
+function soundKick() { beep(150, 0.12, "sine", 0.11, 0, 55); noiseHit(0.07, 0.06, 500); }
+function soundPass() { beep(300, 0.06, "triangle", 0.045, 0); }
+function soundTackle() { beep(1100, 0.035, "square", 0.03, 0); noiseHit(0.05, 0.04, 1800, "highpass"); }
+function soundClick() { beep(660, 0.05, "sine", 0.04, 0); }
+function soundGoal() {
+  beep(523, 0.16, "triangle", 0.06, 0); beep(659, 0.16, "triangle", 0.06, 0.12); beep(784, 0.3, "triangle", 0.07, 0.24);
+  // crowd cheer swell: band-passed noise rising then fading
+  if (!audioCtx || state.muted || !noiseBuf) return;
+  const t0 = audioCtx.currentTime + 0.1;
+  const src = audioCtx.createBufferSource();
+  src.buffer = noiseBuf; src.loop = true;
+  const f = audioCtx.createBiquadFilter();
+  f.type = "bandpass"; f.frequency.value = 900; f.Q.value = 0.6;
+  const g = audioCtx.createGain();
+  g.gain.setValueAtTime(0.001, t0);
+  g.gain.exponentialRampToValueAtTime(0.055, t0 + 0.3);
+  g.gain.exponentialRampToValueAtTime(0.001, t0 + 1.1);
+  src.connect(f); f.connect(g); g.connect(audioCtx.destination);
+  src.start(t0); src.stop(t0 + 1.2);
+}
 function soundWhistle() { beep(2200, 0.14, "square", 0.03, 0); beep(2200, 0.14, "square", 0.03, 0.2); beep(2200, 0.4, "square", 0.035, 0.4); }
-function soundKick() { beep(160, 0.08, "sine", 0.06, 0); }
-function ensureAudio() { if (!audioCtx) { try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { audioCtx = null; } } }
+function soundWhistleShort() { beep(2200, 0.18, "square", 0.03, 0); }
 
 // ---------- input ----------
+const MUTE_BTN = { x: W - 64, y: 12, w: 44, h: 44 }; // speaker icon, top right
+function toggleMute() {
+  ensureAudio();
+  state.muted = !state.muted;
+  soundClick();
+}
+function hitMute(mx, my) {
+  return mx >= MUTE_BTN.x && mx <= MUTE_BTN.x + MUTE_BTN.w
+    && my >= MUTE_BTN.y && my <= MUTE_BTN.y + MUTE_BTN.h;
+}
+
 const KEYMAP = { KeyW: "up", ArrowUp: "up", KeyS: "down", ArrowDown: "down", KeyA: "left", ArrowLeft: "left", KeyD: "right", ArrowRight: "right" };
 window.addEventListener("keydown", (e) => {
   if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Space"].includes(e.code)) e.preventDefault();
   state.keys[e.code] = true;
   ensureAudio();
+  if (e.code === "KeyM") { toggleMute(); return; }
   if (e.code === "Enter" || e.code === "Space") {
     if (state.phase === "title") startMatch();
     else if (state.phase === "fulltime") startMatch();
@@ -180,6 +248,7 @@ canvas.addEventListener("pointerdown", (e) => {
   const r = canvas.getBoundingClientRect();
   state.mouse.x = (e.clientX - r.left) * (W / r.width);
   state.mouse.y = (e.clientY - r.top) * (H / r.height);
+  if (hitMute(state.mouse.x, state.mouse.y)) { toggleMute(); return; }
   if (state.phase === "title" || state.phase === "fulltime") { startMatch(); return; }
   passBall(state.mouse.x, state.mouse.y);
 });
@@ -190,13 +259,14 @@ canvas.addEventListener("pointermove", (e) => {
 });
 
 // ---------- shooting & passing ----------
-function kickBall(tx, ty, power) {
+function kickBall(tx, ty, power, kind) {
   const b = state.ball;
   const dx = tx - b.x, dy = ty - b.y;
   const d = Math.hypot(dx, dy) || 1;
   b.vx = (dx / d) * power; b.vy = (dy / d) * power;
   b.owner = null; b.lastTouch = state.active ? state.active.team : "azure";
-  soundKick();
+  state.stuckT = 0;
+  if (kind === "pass") soundPass(); else soundKick();
 }
 
 function shootBall() {
@@ -230,9 +300,9 @@ function passBall(mx, my) {
   }
   if (best && bestScore > -0.4) {
     // lead the receiver a little along their run
-    kickBall(best.x + best.vx * 0.25, best.y + best.vy * 0.25, 470);
+    kickBall(best.x + best.vx * 0.25, best.y + best.vy * 0.25, 470, "pass");
   } else {
-    kickBall(mx, my, 430);
+    kickBall(mx, my, 430, "pass");
   }
 }
 
@@ -257,9 +327,14 @@ function aiMove(p, dt) {
     // spread out: push up the pitch, drift toward open space
     tx = p.hx + t.attack * 120 + (b.x - (PITCH.x + PITCH.w / 2)) * 0.18;
     ty = p.hy + (b.y - midY) * 0.22;
-    if (nearestMate === p && p.team === "crimson") {
-      // closest red player carries the ball toward goal
-      tx = b.x; ty = b.y;
+    if (nearestMate === p) {
+      // This player carries the ball: dribble toward the foe goal, and cut
+      // infield instead of hugging a touchline — a carrier running along
+      // the line used to pin the ball out of reach and deadlock the game.
+      const nearLine = Math.min(b.y - PITCH.y, PITCH.y + PITCH.h - b.y);
+      const pull = nearLine < 70 ? 0.55 : 0.22; // stronger pull near the line
+      tx = b.x + t.attack * 130;
+      ty = b.y + (midY - b.y) * pull;
     }
   } else if (ballOwnedByFoe) {
     if (nearestMate === p) { tx = b.x; ty = b.y; }           // press the carrier
@@ -339,6 +414,13 @@ function updatePlayers(dt) {
   }
 }
 
+function clampBallInPitch(b) {
+  const midY = PITCH.y + PITCH.h / 2;
+  const inMouth = Math.abs(b.y - midY) < GOAL_H / 2 - 4;
+  b.y = Math.max(PITCH.y + BALL_R, Math.min(PITCH.y + PITCH.h - BALL_R, b.y));
+  if (!inMouth) b.x = Math.max(PITCH.x + BALL_R, Math.min(PITCH.x + PITCH.w - BALL_R, b.x));
+}
+
 function updateBall(dt) {
   const b = state.ball;
   if (b.owner) {
@@ -350,6 +432,10 @@ function updateBall(dt) {
     b.x = o.x + fx * (PLAYER_R + BALL_R + 2);
     b.y = o.y + fy * (PLAYER_R + BALL_R + 2);
     b.vx = o.vx; b.vy = o.vy;
+    // keep the dribbled ball inside the pitch (goal mouth excepted): an
+    // unclamped ball could sit outside a touchline, beyond tackle reach,
+    // and deadlock the game while its carrier ran along the line.
+    clampBallInPitch(b);
     // tackle: an opponent camping on the carrier knocks it loose
     for (const p of state.players) {
       if (p.team === o.team) continue;
@@ -361,6 +447,12 @@ function updateBall(dt) {
           const a = Math.atan2(b.y - p.y, b.x - p.x) + (Math.random() - 0.5) * 0.9;
           b.vx = Math.cos(a) * 260; b.vy = Math.sin(a) * 260;
           b.lastTouch = p.team;
+          state.stuckT = 0;
+          // brief no-trap window: without it the carrier (still standing
+          // on the ball) re-traps it on the very next frame and the
+          // tackle never actually changes possession.
+          b.freeT = 0.45;
+          soundTackle();
           break;
         }
       } else p.tackleT = 0;
@@ -370,8 +462,10 @@ function updateBall(dt) {
     const fr = Math.pow(0.35, dt); // rolling friction
     b.vx *= fr; b.vy *= fr;
     if (Math.hypot(b.vx, b.vy) < 6) { b.vx = 0; b.vy = 0; }
-    // pick-up: a slow ball near a player is trapped
-    if (Math.hypot(b.vx, b.vy) < 300) {
+    if (b.freeT > 0) b.freeT -= dt;
+    // pick-up: a slow ball near a player is trapped (not during the
+    // no-trap window right after a tackle)
+    if (b.freeT <= 0 && Math.hypot(b.vx, b.vy) < 300) {
       const near = nearestToBall(null);
       if (near && Math.hypot(near.x - b.x, near.y - b.y) < PLAYER_R + BALL_R + 4) {
         b.owner = near; b.lastTouch = near.team;
@@ -421,6 +515,29 @@ function scoreGoal(team) {
   soundGoal();
 }
 
+// Safety net: if the ball barely moves for ~2 s while near an edge,
+// gently knock it back infield so play can never deadlock at a line.
+function checkStuckBall(dt) {
+  const b = state.ball;
+  state.stuckSampleT += dt;
+  if (state.stuckSampleT < 0.5) return;
+  state.stuckSampleT = 0;
+  const moved = Math.hypot(b.x - state.stuckX, b.y - state.stuckY);
+  state.stuckX = b.x; state.stuckY = b.y;
+  const nearEdge = b.y < PITCH.y + 46 || b.y > PITCH.y + PITCH.h - 46
+    || b.x < PITCH.x + 46 || b.x > PITCH.x + PITCH.w - 46;
+  if (moved < 8 && nearEdge) state.stuckT += 0.5;
+  else state.stuckT = 0;
+  if (state.stuckT >= 2) {
+    state.stuckT = 0;
+    b.owner = null;
+    const cx = PITCH.x + PITCH.w / 2, cy = PITCH.y + PITCH.h / 2;
+    const d = Math.hypot(cx - b.x, cy - b.y) || 1;
+    b.vx = ((cx - b.x) / d) * 200; b.vy = ((cy - b.y) / d) * 200;
+    soundWhistleShort();
+  }
+}
+
 function endMatch() {
   state.phase = "fulltime"; state.phaseT = 0;
   state.winner = state.score.azure > state.score.crimson ? "azure"
@@ -443,6 +560,7 @@ function update(dt) {
     if (state.clock <= 0) { state.clock = 0; endMatch(); return; }
     updatePlayers(dt);
     updateBall(dt);
+    checkStuckBall(dt);
   } else if (state.phase === "goal") {
     updatePlayers(dt);
     updateBall(dt);
@@ -612,6 +730,32 @@ function drawClockIcon(x, y, s) {
   ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + s * 0.4, y); ctx.stroke();
 }
 
+function drawMuteButton() {
+  const b = MUTE_BTN;
+  ctx.fillStyle = "rgba(8,18,12,0.72)";
+  roundRect(b.x, b.y, b.w, b.h, 9); ctx.fill();
+  ctx.strokeStyle = "rgba(255,255,255,0.3)"; ctx.lineWidth = 1.5;
+  roundRect(b.x, b.y, b.w, b.h, 9); ctx.stroke();
+  const cx = b.x + 17, cy = b.y + b.h / 2;
+  // speaker body
+  ctx.fillStyle = state.muted ? "rgba(255,255,255,0.45)" : "#ffffff";
+  ctx.beginPath();
+  ctx.moveTo(cx - 6, cy - 4); ctx.lineTo(cx - 1, cy - 4); ctx.lineTo(cx + 4, cy - 9);
+  ctx.lineTo(cx + 4, cy + 9); ctx.lineTo(cx - 1, cy + 4); ctx.lineTo(cx - 6, cy + 4);
+  ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = state.muted ? "rgba(255,255,255,0.45)" : "#ffffff";
+  ctx.lineWidth = 2;
+  if (state.muted) {
+    // mute cross
+    ctx.beginPath(); ctx.moveTo(cx + 9, cy - 6); ctx.lineTo(cx + 17, cy + 6); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(cx + 17, cy - 6); ctx.lineTo(cx + 9, cy + 6); ctx.stroke();
+  } else {
+    // sound waves
+    ctx.beginPath(); ctx.arc(cx + 5, cy, 7, -Math.PI / 3, Math.PI / 3); ctx.stroke();
+    ctx.beginPath(); ctx.arc(cx + 5, cy, 12, -Math.PI / 3, Math.PI / 3); ctx.stroke();
+  }
+}
+
 function drawScoreboard() {
   const cx = W / 2, y = 34;
   ctx.fillStyle = "rgba(8,18,12,0.88)";
@@ -668,7 +812,7 @@ function drawHint() {
   ctx.fillStyle = "rgba(8,18,12,0.72)";
   roundRect(18, H - 52, 560, 34, 9); ctx.fill();
   ctx.fillStyle = "#ffffff"; ctx.font = "15px Arial"; ctx.textAlign = "left"; ctx.textBaseline = "middle";
-  ctx.fillText("WASD / arrows move  ·  SHIFT sprint  ·  SPACE shoot  ·  CLICK pass", 32, H - 35);
+  ctx.fillText("WASD / arrows move  ·  SHIFT sprint  ·  SPACE shoot  ·  CLICK pass  ·  M mute", 32, H - 35);
   ctx.globalAlpha = 1;
 }
 
@@ -704,7 +848,7 @@ function drawTitle() {
   roundRect(W / 2 - 300, 372, 600, 118, 14); ctx.stroke();
   ctx.fillStyle = "#ffffff"; ctx.font = "19px Arial";
   ctx.fillText("WASD / arrows — move", W / 2, 400);
-  ctx.fillText("SHIFT — sprint    SPACE — shoot    CLICK — pass", W / 2, 432);
+  ctx.fillText("SHIFT — sprint    SPACE — shoot    CLICK — pass    M — mute", W / 2, 432);
   ctx.fillStyle = "#ffd94a"; ctx.font = "bold 21px Arial";
   ctx.fillText("Click or press Enter to kick off", W / 2, 468);
   ctx.fillStyle = "rgba(255,255,255,0.6)"; ctx.font = "15px Arial";
@@ -741,6 +885,7 @@ function render() {
   drawBall();
   drawConfetti();
   drawScoreboard();
+  drawMuteButton();
   drawHint();
   if (state.phase === "goal") drawGoalBanner();
   if (state.phase === "title") drawTitle();
